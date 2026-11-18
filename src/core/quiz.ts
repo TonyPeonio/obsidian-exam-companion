@@ -197,7 +197,8 @@ export function parseQuizSections(content: string): QuizResult[] {
 		const m = /^Quiz (\d{4}-\d{2}-\d{2})$/.exec(sec.heading);
 		if (!m) continue;
 		let current: QuizResult | null = null;
-		for (const line of sec.text.split("\n")) {
+		// A note saved with Windows line endings has a `\r` at the end of every line.
+		for (const line of sec.text.split(/\r?\n/)) {
 			const q = /^- \[( |x|X)\] (.+)$/.exec(line);
 			if (q) {
 				current = { date: m[1], question: q[2].trim(), answer: "", link: "", correct: q[1] !== " " };
@@ -284,15 +285,20 @@ export function mergeFlashcards(existing: string, cards: string[], header = ""):
 	return (base ? base + "\n\n" : "") + add.join("\n\n") + "\n";
 }
 
-/** Today's quiz topics from today's plan items and the topics' full text. */
+/**
+ * Today's quiz topics from today's plan items and the topics' full text. An item whose note
+ * or section is no longer found (renamed, moved, emptied) is left out: with no text to read,
+ * the model could only make questions up from the title.
+ */
 export function quizTopicsFor(items: PlanItem[], topics: Topic[]): QuizTopic[] {
 	const out: QuizTopic[] = [];
 	const seen = new Set<string>();
 	for (const item of items) {
 		if (seen.has(item.topicId)) continue;
 		seen.add(item.topicId);
-		const t = topics.find((x) => x.id === item.topicId);
-		out.push({ title: item.title, text: t?.text ?? "", link: item.link });
+		const text = topics.find((x) => x.id === item.topicId)?.text ?? "";
+		if (!text.trim()) continue;
+		out.push({ title: item.title, text, link: item.link });
 	}
 	return out;
 }

@@ -49,6 +49,8 @@ Companion (local-model rubric grading with verbatim evidence) and Branching Tabl
 
 1. **Plan an exam** (ribbon icon or command). Enter the course folder (folders are suggested),
    the exam name and date, and minutes per day. The plan opens as `Exams/<Course> – <Exam> <date>.md`.
+   A note with that name is never written over: planning the same exam again leaves it as it is
+   and writes the new plan as `… <date> 2.md`.
 2. Each day, work through that day's checklist. Run **Today's quiz** (with the plan open, or from
    anywhere when exactly one plan covers today) to get questions on today's topics under
    `## Quiz YYYY-MM-DD`; open the answer callouts to check yourself and tick what you got right.
@@ -89,7 +91,11 @@ ordinary days. The result is deterministic for the same notes and inputs.
 **Plan note.** Frontmatter holds `exam`, `date`, `course_folder`, `minutes_per_day` and
 `weak_topics`; `## Plan` has one `### YYYY-MM-DD (Day)` section per day with task lines
 `- [ ] Topic — 25 min — [[Note#Heading]]`; `## Topics` lists every topic with its weight. Quiz
-sections are appended after that. *Record quiz results* rewrites only `## Plan` from today on.
+sections are appended after that. *Record quiz results* writes only the `weak_topics` lines of the
+frontmatter and the days of `## Plan` from today on; every other property, the days before today
+and all other sections stay exactly as they are. In the days it rebuilds, items you have ticked
+stay ticked on their day and are not planned again, and lines that are not plan items (your own
+tasks and remarks) stay under their day; unticked plan items there are scheduled afresh.
 
 **Quiz.** The system prompt asks for exactly N `Q:` / `A:` pairs supported by the given text, in
 explain/compare/compute style; the user message carries today's topics' text, trimmed to the
@@ -113,9 +119,12 @@ path against a real Ollama model with three lecture notes and checks the questio
 
 ## Privacy and network use
 
-The plugin talks only to the Ollama URL you set (localhost by default), and only when you run
-*Today's quiz*. It reads the notes in the course folder you choose and writes under the exams and
-flashcards folders. No telemetry, no accounts.
+The plugin talks only to the Ollama URL you set (localhost by default): when you run *Today's
+quiz*, when you open the plugin's settings (to list the installed models) and when you press
+*Test connection*. It reads the notes in the course folder you choose and writes under the exams
+and flashcards folders. A quiz is only written from notes that are still there: if today's topics
+are no longer found (the folder, a note or a heading was renamed after planning), no request is
+sent and the plugin says so. No telemetry, no accounts.
 
 ## Development
 

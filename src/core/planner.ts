@@ -1,5 +1,5 @@
 import { addDays, daysBetween, dateRange, weekday } from "./dates";
-import { parseFrontmatter, renderFrontmatter, type FrontmatterValue } from "./frontmatter";
+import { parseFrontmatter, renderFrontmatter, setFrontmatterList, type FrontmatterValue } from "./frontmatter";
 import { topicLink, type Topic } from "./topics";
 
 /**
@@ -84,6 +84,11 @@ export interface ScheduleOptions {
 	/** Topics whose review already happened. */
 	reviewed?: Set<string>;
 	weakTopics?: string[];
+	/**
+	 * Items the student has already ticked on a day of this schedule, by date. They stay on
+	 * their day as they are, use that day's minutes, and are not scheduled a second time.
+	 */
+	done?: Map<string, PlanItem[]>;
 }
 
 /**
@@ -96,13 +101,27 @@ export function buildSchedule(topics: Topic[], start: string, examDate: string, 
 	if (dates.length === 0) throw new PlanError("The exam date must be after the start date.");
 	if (topics.length === 0) throw new PlanError("No topics found: the course folder has no notes with content.");
 	const cap = Math.max(MIN_SLOT, minutesPerDay);
-	const days: Budget[] = dates.map((date) => ({ date, left: cap, items: [] }));
+	const days: Budget[] = dates.map((date) => {
+		const items = (opts.done?.get(date) ?? []).slice();
+		return { date, left: cap - items.reduce((n, i) => n + i.minutes, 0), items };
+	});
 	const finalCount = dates.length >= 4 ? FINAL_DAYS : dates.length >= 2 ? 1 : 0;
 	const studyDays = days.slice(0, days.length - finalCount);
 	const finalDays = days.slice(days.length - finalCount);
-	const learned = opts.learned ?? new Set<string>();
-	const reviewed = opts.reviewed ?? new Set<string>();
+	const learned = new Set(opts.learned ?? []);
+	const reviewed = new Set(opts.reviewed ?? []);
 	const weak = new Set(opts.weakTopics ?? []);
+	const learnedOn = new Map<string, number>();
+	// What is already ticked counts as done; a ticked first pass still gets its review 3–5 days later.
+	(studyDays.length ? studyDays : days).forEach((d, index) => {
+		for (const i of d.items) if (i.kind === "learn") learnedOn.set(i.topicId, index);
+	});
+	for (const d of days) {
+		for (const i of d.items) {
+			if (i.kind === "learn") learned.add(i.topicId);
+			else if (i.kind === "review") reviewed.add(i.topicId);
+		}
+	}
 
 	const toLearn = topics.filter((t) => !learned.has(t.id));
 	const totalWords = toLearn.reduce((n, t) => n + t.words, 0);
@@ -111,7 +130,6 @@ export function buildSchedule(topics: Topic[], start: string, examDate: string, 
 	const allWords = topics.reduce((n, t) => n + t.words, 0);
 	// Half the study time goes to first passes, the rest to reviews and slack.
 	const learnBudget = Math.max(studyDays.length, 1) * cap * 0.5;
-	const learnedOn = new Map<string, number>();
 	let cursor = 0;
 	for (const t of toLearn) {
 		const minutes = minutesFor(t, totalWords, learnBudget, cap);
@@ -162,7 +180,10 @@ export function buildSchedule(topics: Topic[], start: string, examDate: string, 
 			for (let k = 0; k < perDay; k++) picks.push(ranked[(d * perDay + k) % ranked.length]);
 			const unique = picks.filter((t, i) => picks.findIndex((x) => x.id === t.id) === i);
 			const minutes = Math.max(MIN_SLOT, Math.floor(cap / unique.length));
-			for (const t of unique) finalDays[d].items.push({ topicId: t.id, title: t.title, minutes, kind: "final", link: topicLink(t), done: false });
+			for (const t of unique) {
+				if (finalDays[d].items.some((i) => i.kind === "final" && i.topicId === t.id)) continue;
+				finalDays[d].items.push({ topicId: t.id, title: t.title, minutes, kind: "final", link: topicLink(t), done: false });
+			}
 		}
 	}
 	return days.map((d) => ({ date: d.date, items: d.items }));
@@ -174,14 +195,21 @@ export function renderItem(item: PlanItem): string {
 	return `- [${item.done ? "x" : " "}] ${KIND_PREFIX[item.kind]}${item.title} — ${item.minutes} min — ${item.link}`;
 }
 
-export function renderDays(days: PlanDay[]): string {
+/** What a rebuild carries over from the note as written: day headings and the student's own lines, by date. */
+export interface KeptText {
+	headings?: Map<string, string>;
+	extra?: Map<string, string[]>;
+}
+
+export function renderDays(days: PlanDay[], keep: KeptText = {}): string {
 	const out: string[] = [];
 	for (const day of days) {
-		out.push(`### ${day.date} (${weekday(day.date)})`, "");
-		if (day.items.length === 0) out.push("- Rest day", "");
+		const extra = keep.extra?.get(day.date) ?? [];
+		out.push(keep.headings?.get(day.date) ?? `### ${day.date} (${weekday(day.date)})`, "");
+		if (day.items.length === 0 && extra.length === 0) out.push("- Rest day", "");
 		else {
 			for (const item of day.items) out.push(renderItem(item));
-			out.push("");
+			out.push(...extra, "");
 		}
 	}
 	return out.join("\n").trimEnd() + "\n";
@@ -307,47 +335,105 @@ export function parsePlanNote(content: string): Plan {
 	};
 }
 
+const DAY_RE = /^### (\d{4}-\d{2}-\d{2})/;
+
 /**
- * Rebuilds the plan from `todayDate` onward: days before today are kept as written (ticks
- * included); what was learned or reviewed on those days is not scheduled again; weak topics
- * get an extra review. Everything after `## Plan` in the note is left untouched.
+ * Rebuilds the plan from `todayDate` onward and changes nothing else in the note. Only the
+ * lines of `## Plan` from the first day dated today or later are written again: the
+ * frontmatter, the days before today and every other section stay byte for byte as they are.
+ * What was learned or reviewed before today is not scheduled again; weak topics get an extra
+ * review. In the days that are rebuilt, the student's own text survives: ticked items stay
+ * ticked on their day and are not planned a second time, and lines that are not plan items
+ * (own tasks, remarks) stay under their day.
  */
 export function rebuildPlan(content: string, todayDate: string): string {
 	const plan = parsePlanNote(content);
 	if (daysBetween(todayDate, plan.meta.date) <= 0) return content;
-	const past = plan.days.filter((d) => d.date < todayDate);
-	const learned = new Set<string>();
-	const reviewed = new Set<string>();
-	for (const d of past) {
-		for (const i of d.items) {
-			if (i.kind === "learn") learned.add(i.topicId);
-			else reviewed.add(i.topicId);
+	if (plan.topics.length === 0) throw new PlanError("This plan has no topic lines under ## Topics, so its remaining days cannot be rebuilt.");
+	const start = plan.days.length && plan.days[0].date > todayDate ? plan.days[0].date : todayDate;
+
+	// The lines of the `## Plan` section, found the way splitSections finds it.
+	const lines = content.split("\n");
+	const fmBlock = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(content)?.[0] ?? "";
+	let planStart = -1;
+	let planEnd = lines.length;
+	let inFence = false;
+	for (let i = fmBlock ? (fmBlock.endsWith("\n") ? fmBlock.split("\n").length - 1 : lines.length) : 0; i < lines.length; i++) {
+		if (/^\s*(```|~~~)/.test(lines[i])) inFence = !inFence;
+		const m = !inFence && /^## (.+?)\s*$/.exec(lines[i]);
+		if (!m) continue;
+		if (planStart >= 0) {
+			planEnd = i;
+			break;
+		}
+		if (m[1] === "Plan") planStart = i;
+	}
+	if (planStart < 0) return content;
+	let from = planEnd;
+	for (let i = planStart + 1; i < planEnd; i++) {
+		const d = DAY_RE.exec(lines[i]);
+		if (d && d[1] >= start) {
+			from = i;
+			break;
 		}
 	}
-	const start = plan.days.length && plan.days[0].date > todayDate ? plan.days[0].date : todayDate;
-	const future = buildSchedule(plan.topics, start, plan.meta.date, plan.meta.minutesPerDay, { learned, reviewed, weakTopics: plan.meta.weakTopics });
-	const days = [...past, ...future];
-	const fm = parseFrontmatter(content);
-	fm.data.weak_topics = plan.meta.weakTopics;
-	const secs = splitSections(fm.body);
-	const rebuilt = secs
-		.map((s) => {
-			if (s.heading === "") return s.text;
-			if (s.heading === "Plan") return `## Plan\n\n${renderDays(days).trimEnd()}\n`;
-			return `## ${s.heading}\n${s.text}`;
-		})
-		.join("\n")
-		.replace(/\n{3,}/g, "\n\n");
-	return renderFrontmatter(fm.data) + rebuilt.replace(/^\n+/, "");
+
+	// What the student wrote in the part that is rebuilt.
+	const headings = new Map<string, string>();
+	const extra = new Map<string, string[]>();
+	let date = "";
+	for (let i = from; i < planEnd; i++) {
+		const line = lines[i].replace(/\r$/, "");
+		const d = DAY_RE.exec(line);
+		if (d) {
+			date = d[1];
+			if (!headings.has(date)) headings.set(date, line);
+			continue;
+		}
+		if (!line.trim() || line.trim() === "- Rest day") continue;
+		const item = ITEM_RE.exec(line);
+		// Plan items of the rebuilt days are scheduled again, or kept below when ticked. A
+		// ticked item on a day outside the schedule is kept as the line it is.
+		if (item && date >= start && (item[1] === " " || date < plan.meta.date)) continue;
+		extra.set(date, [...(extra.get(date) ?? []), line]);
+	}
+
+	const learned = new Set<string>();
+	const reviewed = new Set<string>();
+	const done = new Map<string, PlanItem[]>();
+	for (const d of plan.days) {
+		for (const i of d.items) {
+			if (d.date < start) {
+				if (i.kind === "learn") learned.add(i.topicId);
+				else reviewed.add(i.topicId);
+			} else if (i.done && d.date < plan.meta.date) done.set(d.date, [...(done.get(d.date) ?? []), i]);
+		}
+	}
+	const future = buildSchedule(plan.topics, start, plan.meta.date, plan.meta.minutesPerDay, { learned, reviewed, weakTopics: plan.meta.weakTopics, done });
+	// Days the schedule no longer has (the exam was moved earlier) keep the student's lines.
+	const scheduled = new Set(future.map((d) => d.date));
+	const leftover = Array.from(extra.keys())
+		.filter((d) => !scheduled.has(d))
+		.map((d) => ({ date: d, items: [] }));
+	const rendered = renderDays([...future, ...leftover], { headings, extra }).trimEnd().split("\n");
+
+	const head = lines.slice(0, from);
+	while (head.length > planStart + 1 && head[head.length - 1].trim() === "") head.pop();
+	const tail = lines.slice(planEnd);
+	return [...head, "", ...rendered, "", ...tail].join("\n");
 }
 
-/** Adds titles to the plan's weak topics (frontmatter) and returns the updated content. */
+/**
+ * Adds titles to the plan's weak topics and returns the updated content. Only the
+ * `weak_topics` lines of the frontmatter are written; the note is returned as it is when
+ * there is nothing to add.
+ */
 export function addWeakTopics(content: string, titles: string[]): string {
-	const fm = parseFrontmatter(content);
-	const existing = Array.isArray(fm.data.weak_topics) ? fm.data.weak_topics : [];
+	const value = parseFrontmatter(content).data.weak_topics;
+	const existing = Array.isArray(value) ? value : value ? [value] : [];
 	const merged = Array.from(new Set([...existing, ...titles.map((t) => t.trim()).filter(Boolean)]));
-	fm.data.weak_topics = merged;
-	return renderFrontmatter(fm.data) + fm.body.replace(/^\n+/, "");
+	if (merged.length === existing.length) return content;
+	return setFrontmatterList(content, "weak_topics", merged);
 }
 
 /** The items planned for `date`, with the topics they refer to. */

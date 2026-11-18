@@ -32,6 +32,18 @@ export function notesInFolder(vault: VaultAccess, folder: string): NoteInfo[] {
 		.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+/**
+ * Creates a new note and never touches an existing one: when `path` is taken, the note is
+ * written as `<name> 2.md`, `<name> 3.md`, … Returns the path that was written.
+ */
+export async function createNote(vault: VaultAccess, path: string, content: string): Promise<string> {
+	const stem = path.replace(/\.md$/i, "");
+	let free = path;
+	for (let n = 2; vault.exists(free); n++) free = `${stem} ${n}.md`;
+	await vault.create(free, content);
+	return free;
+}
+
 /** Creates or overwrites. */
 export async function writeNote(vault: VaultAccess, path: string, content: string): Promise<void> {
 	if (vault.exists(path)) await vault.modify(path, content);

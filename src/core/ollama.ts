@@ -79,9 +79,7 @@ export class OllamaClient {
 			if (req.signal?.aborted) throw err;
 			if (this.fallbackPost) {
 				body.stream = false;
-				const r = await this.fallbackPost(url, JSON.stringify(body), "POST");
-				if (r.status >= 400) throw new OllamaError(extractError(r.text, r.status), r.status);
-				const json = JSON.parse(r.text) as Record<string, unknown>;
+				const json = await this.viaFallback(url, JSON.stringify(body), "POST");
 				const raw = ((json.message ?? {}) as Record<string, unknown>).content;
 				const content = typeof raw === "string" ? raw : "";
 				req.onDelta?.(content);
@@ -116,13 +114,31 @@ export class OllamaClient {
 			return (await res.json()) as Record<string, unknown>;
 		} catch (err) {
 			if (err instanceof OllamaError) throw err;
-			if (this.fallbackPost) {
-				const r = await this.fallbackPost(url, payload, method);
-				if (r.status >= 400) throw new OllamaError(extractError(r.text, r.status), r.status);
-				return JSON.parse(r.text) as Record<string, unknown>;
-			}
+			if (this.fallbackPost) return this.viaFallback(url, payload, method);
 			throw new OllamaError(`Cannot reach Ollama at ${this.baseUrl}. Is it running? (${describe(err)})`);
 		}
+	}
+
+	/**
+	 * The second attempt after `fetch` failed. When this request fails too, nothing is
+	 * listening at the URL (Obsidian's `requestUrl` rejects with `net::ERR_CONNECTION_REFUSED`);
+	 * when the reply is not JSON, something other than Ollama answered.
+	 */
+	private async viaFallback(url: string, payload: string | undefined, method: "GET" | "POST"): Promise<Record<string, unknown>> {
+		let r: { status: number; text: string };
+		try {
+			r = await this.fallbackPost!(url, payload, method);
+		} catch (err) {
+			throw new OllamaError(`Cannot reach Ollama at ${this.baseUrl}. Is it running? (${describe(err)})`);
+		}
+		if (r.status >= 400) throw new OllamaError(extractError(r.text, r.status), r.status);
+		try {
+			const json: unknown = JSON.parse(r.text);
+			if (json && typeof json === "object") return json as Record<string, unknown>;
+		} catch {
+			// not JSON
+		}
+		throw new OllamaError(`The server at ${this.baseUrl} did not answer like Ollama (HTTP ${r.status}, not JSON). Check the URL in settings.`);
 	}
 }
 

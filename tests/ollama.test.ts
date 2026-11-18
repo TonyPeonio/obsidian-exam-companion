@@ -70,6 +70,32 @@ describe("OllamaClient", () => {
 		expect(explainOllamaError(new Error("Cannot reach Ollama at http://x"), "m", "http://x")).toMatch(/Start Ollama/);
 	});
 
+	it("says Ollama cannot be reached when the fallback request fails too, and names a server that is not Ollama", async () => {
+		// What Obsidian does with Ollama stopped: fetch fails, then requestUrl rejects as well.
+		const down = new OllamaClient(
+			() => "http://localhost:11434",
+			fakeFetch(() => {
+				throw new TypeError("Failed to fetch");
+			}),
+			async () => {
+				throw new Error("net::ERR_CONNECTION_REFUSED");
+			},
+		);
+		const err: unknown = await down.chat({ model: "m", messages: [] }).catch((e: unknown) => e);
+		expect(explainOllamaError(err, "m", "http://localhost:11434")).toBe("Cannot reach Ollama at http://localhost:11434. Start Ollama or fix the URL in settings.");
+		await expect(down.version()).rejects.toThrow(/Cannot reach Ollama at http:\/\/localhost:11434/);
+		// The URL points at something else that answers with a web page.
+		const other = new OllamaClient(
+			() => "http://x",
+			fakeFetch(() => {
+				throw new TypeError("Failed to fetch");
+			}),
+			async () => ({ status: 200, text: "<html>router login</html>" }),
+		);
+		await expect(other.chat({ model: "m", messages: [] })).rejects.toThrow(/did not answer like Ollama/);
+		await expect(other.version()).rejects.toThrow(/did not answer like Ollama/);
+	});
+
 	it("parses ndjson across chunk boundaries", async () => {
 		const out = [];
 		for await (const o of ndjson(streamOf([{ a: 1 }, { b: 2 }]))) out.push(o);

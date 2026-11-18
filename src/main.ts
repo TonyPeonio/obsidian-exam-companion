@@ -4,7 +4,7 @@ import { createPlan, loadTopics } from "./core/exam";
 import { OllamaClient, explainOllamaError } from "./core/ollama";
 import { PlanError, addWeakTopics, itemsOn, parsePlanNote, rebuildPlan, type Plan } from "./core/planner";
 import { attachTopics, buildQuizUserMessage, flashcards, flashcardsHeader, latestQuiz, mergeFlashcards, parseQuiz, quizSystemPrompt, quizTopicsFor, renderQuizSection, weakTopicTitles } from "./core/quiz";
-import { writeNote } from "./core/vault";
+import { createNote, writeNote } from "./core/vault";
 import { ObsidianVault } from "./obsidian-vault";
 import { PlanModal } from "./plan-modal";
 import { DEFAULT_SETTINGS, type ExamCompanionSettings } from "./settings";
@@ -62,13 +62,14 @@ export default class ExamCompanionPlugin extends Plugin {
 		if (!req) return;
 		try {
 			const { plan, content, fileName } = await createPlan(this.vault, req);
-			const path = normalizePath(`${this.settings.examsFolder}/${fileName}`);
-			await writeNote(this.vault, path, content);
+			const wanted = normalizePath(`${this.settings.examsFolder}/${fileName}`);
+			// A plan with this name may hold ticks, quizzes and the student's notes: never write over it.
+			const path = await createNote(this.vault, wanted, content);
 			this.settings.lastCourseFolder = req.courseFolder;
 			this.settings.minutesPerDay = req.minutesPerDay;
 			await this.saveSettings();
 			await this.app.workspace.openLinkText(path, "", false);
-			new Notice(`Planned ${plan.topics.length} topics over ${plan.days.length} days.`);
+			new Notice(`Planned ${plan.topics.length} topics over ${plan.days.length} days.${path === wanted ? "" : ` "${wanted}" already exists and was left as it is; the new plan is "${path}".`}`, path === wanted ? undefined : 10000);
 		} catch (err) {
 			new Notice(err instanceof PlanError ? err.message : `Could not create the plan: ${(err as Error).message}`, 8000);
 		}
@@ -96,6 +97,10 @@ export default class ExamCompanionPlugin extends Plugin {
 		}
 		const topics = await loadTopics(this.vault, plan.meta.courseFolder);
 		const quizTopics = quizTopicsFor(items, topics);
+		if (quizTopics.length === 0) {
+			new Notice(`No quiz written: the notes for today's topics were not found under "${plan.meta.courseFolder || "/"}". If the folder, a note or a heading was renamed after planning, make a new plan with Plan an exam.`, 10000);
+			return;
+		}
 		const { message, truncated } = buildQuizUserMessage(quizTopics, this.settings.questionsPerQuiz, this.settings.numCtx);
 		const notice = new Notice(`Writing today's quiz with ${this.settings.model}…`, 0);
 		try {
@@ -110,7 +115,12 @@ export default class ExamCompanionPlugin extends Plugin {
 				think: this.settings.thinking ? true : false,
 			});
 			const pairs = parseQuiz(reply, this.settings.questionsPerQuiz);
-			if (pairs.length === 0) throw new Error("The model's reply had no Q:/A: pairs. Try again or pick a larger model.");
+			if (pairs.length === 0) {
+				// Not an Ollama failure: the model answered, but with nothing usable.
+				notice.hide();
+				new Notice(`No quiz written: ${reply.trim() ? "the reply from" : "an empty reply from"} ${this.settings.model} had no Q:/A: pairs. The plan note was not changed. Try again or pick a larger model.`, 10000);
+				return;
+			}
 			const questions = attachTopics(pairs, quizTopics);
 			const section = renderQuizSection(date, questions);
 			const current = await this.app.vault.read(file);
@@ -140,11 +150,19 @@ export default class ExamCompanionPlugin extends Plugin {
 		}
 		const items = plan.days.flatMap((d) => d.items);
 		const weak = weakTopicTitles(results, items);
-		const withWeak = addWeakTopics(content, weak);
-		const rebuilt = rebuildPlan(withWeak, today());
-		if (rebuilt !== content) await this.app.vault.modify(file, rebuilt);
+		let withWeak: string;
+		let rebuilt: string;
+		try {
+			withWeak = addWeakTopics(content, weak);
+			rebuilt = rebuildPlan(withWeak, today());
+			if (rebuilt !== content) await this.app.vault.modify(file, rebuilt);
+		} catch (err) {
+			// Without this the command ended silently and the note stayed as it was.
+			new Notice(`Quiz results not recorded; the plan note was not changed. ${(err as Error).message}`, 10000);
+			return;
+		}
 		const right = results.filter((r) => r.correct).length;
-		const outcome = !weak.length ? " No weak topics; plan unchanged." : rebuilt !== withWeak ? ` Weak topics added: ${weak.join(", ")}. Plan rebuilt from today.` : ` Weak topics added: ${weak.join(", ")}. No study days left to rebuild.`;
+		const outcome = !weak.length ? (rebuilt !== content ? " No weak topics. Plan rebuilt from today." : " No weak topics; plan unchanged.") : rebuilt !== withWeak ? ` Weak topics added: ${weak.join(", ")}. Plan rebuilt from today.` : ` Weak topics added: ${weak.join(", ")}. No study days left to rebuild.`;
 		new Notice(`${right}/${results.length} right.${outcome}`, 8000);
 	}
 

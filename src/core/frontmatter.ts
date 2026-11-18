@@ -62,6 +62,29 @@ export function renderFrontmatter(data: Record<string, FrontmatterValue>): strin
 	return lines.join("\n") + "\n";
 }
 
+/**
+ * Sets one list key in the note's frontmatter and leaves every other line of the block exactly
+ * as it is: properties this parser does not model (nested values, booleans, keys with spaces),
+ * comments and quoting all survive. Adds a frontmatter block when the note has none.
+ */
+export function setFrontmatterList(content: string, key: string, values: string[]): string {
+	const rendered = values.length === 0 ? [`${key}: []`] : [`${key}:`, ...values.map((v) => `  - ${quote(v)}`)];
+	const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+	if (!m) return `---\n${rendered.join("\n")}\n---\n${content}`;
+	const eol = m[0].includes("\r\n") ? "\r\n" : "\n";
+	const lines = m[1].split(/\r?\n/);
+	const start = lines.findIndex((l) => l.startsWith(`${key}:`));
+	if (start < 0) lines.push(...rendered);
+	else {
+		let end = start + 1;
+		// A block list under `key:`; an inline value (`key: [a, b]`) is the one line.
+		if (lines[start].slice(key.length + 1).trim() === "") while (end < lines.length && /^\s*-(\s|$)/.test(lines[end])) end++;
+		lines.splice(start, end - start, ...rendered);
+	}
+	const closing = m[0].endsWith("\n") ? eol : "";
+	return `---${eol}${lines.join(eol)}${eol}---${closing}${content.slice(m[0].length)}`;
+}
+
 function unquote(s: string): string {
 	const t = s.trim();
 	if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) return t.slice(1, -1).replace(/\\"/g, '"');
