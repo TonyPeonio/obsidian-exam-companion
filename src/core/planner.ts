@@ -201,14 +201,22 @@ export interface KeptText {
 	extra?: Map<string, string[]>;
 }
 
+/** A line that starts a list item or is indented: it may follow a task line directly. */
+const LIST_OR_INDENTED = /^(?:\s|[-*+] |\d+[.)] )/;
+
 export function renderDays(days: PlanDay[], keep: KeptText = {}): string {
 	const out: string[] = [];
 	for (const day of days) {
-		const extra = keep.extra?.get(day.date) ?? [];
+		let extra = keep.extra?.get(day.date) ?? [];
+		// With no task above them the kept lines start right under the heading's blank line.
+		if (day.items.length === 0) while (extra.length && extra[0] === "") extra = extra.slice(1);
 		out.push(keep.headings?.get(day.date) ?? `### ${day.date} (${weekday(day.date)})`, "");
 		if (day.items.length === 0 && extra.length === 0) out.push("- Rest day", "");
 		else {
 			for (const item of day.items) out.push(renderItem(item));
+			// Markdown reads a text line directly under a list item as part of that item, so a
+			// remark gets a blank line between it and the last task. Own list items follow directly.
+			if (day.items.length && extra.length && extra[0] !== "" && !LIST_OR_INDENTED.test(extra[0])) out.push("");
 			out.push(...extra, "");
 		}
 	}
@@ -378,24 +386,49 @@ export function rebuildPlan(content: string, todayDate: string): string {
 		}
 	}
 
+	// The days the new schedule has, and the topics it can place.
+	const scheduledDates = new Set(dateRange(start, addDays(plan.meta.date, -1)));
+	const topicIds = new Set(plan.topics.map((t) => t.id));
+
 	// What the student wrote in the part that is rebuilt.
 	const headings = new Map<string, string>();
 	const extra = new Map<string, string[]>();
 	let date = "";
+	// Blank lines since the last non-blank line of the day; those right under the heading do not count.
+	let blanks = 0;
+	let inDay = false;
 	for (let i = from; i < planEnd; i++) {
 		const line = lines[i].replace(/\r$/, "");
 		const d = DAY_RE.exec(line);
 		if (d) {
 			date = d[1];
 			if (!headings.has(date)) headings.set(date, line);
+			blanks = 0;
+			inDay = false;
 			continue;
 		}
-		if (!line.trim() || line.trim() === "- Rest day") continue;
+		if (!line.trim()) {
+			if (inDay) blanks++;
+			continue;
+		}
+		inDay = true;
 		const item = ITEM_RE.exec(line);
-		// Plan items of the rebuilt days are scheduled again, or kept below when ticked. A
-		// ticked item on a day outside the schedule is kept as the line it is.
-		if (item && date >= start && (item[1] === " " || date < plan.meta.date)) continue;
-		extra.set(date, [...(extra.get(date) ?? []), line]);
+		// An unticked plan item is scheduled again, but only when its topic is one the schedule
+		// knows: a line of the same shape that links to any other note is the student's own task
+		// and would be gone otherwise.
+		const scheduledAgain = !!item && item[1] === " " && date >= start && topicIds.has(topicIdFromLink(item[5]));
+		// A ticked item on a day of the schedule is kept through `done` below; on any other day
+		// it is kept as the line it is.
+		const keptAsDone = !!item && item[1] !== " " && scheduledDates.has(date);
+		if (scheduledAgain || keptAsDone || line.trim() === "- Rest day") {
+			blanks = 0;
+			continue;
+		}
+		// Blank lines between the student's lines (paragraphs, a code block) stay where they are.
+		const kept = extra.get(date) ?? [];
+		for (; blanks > 0; blanks--) kept.push("");
+		kept.push(line);
+		extra.set(date, kept);
 	}
 
 	const learned = new Set<string>();
@@ -406,7 +439,7 @@ export function rebuildPlan(content: string, todayDate: string): string {
 			if (d.date < start) {
 				if (i.kind === "learn") learned.add(i.topicId);
 				else reviewed.add(i.topicId);
-			} else if (i.done && d.date < plan.meta.date) done.set(d.date, [...(done.get(d.date) ?? []), i]);
+			} else if (i.done && scheduledDates.has(d.date)) done.set(d.date, [...(done.get(d.date) ?? []), i]);
 		}
 	}
 	const future = buildSchedule(plan.topics, start, plan.meta.date, plan.meta.minutesPerDay, { learned, reviewed, weakTopics: plan.meta.weakTopics, done });
@@ -431,9 +464,10 @@ export function rebuildPlan(content: string, todayDate: string): string {
 export function addWeakTopics(content: string, titles: string[]): string {
 	const value = parseFrontmatter(content).data.weak_topics;
 	const existing = Array.isArray(value) ? value : value ? [value] : [];
-	const merged = Array.from(new Set([...existing, ...titles.map((t) => t.trim()).filter(Boolean)]));
-	if (merged.length === existing.length) return content;
-	return setFrontmatterList(content, "weak_topics", merged);
+	// Compared by title, not by count: a list that holds one topic twice still takes a new one.
+	const add = Array.from(new Set(titles.map((t) => t.trim()).filter(Boolean))).filter((t) => !existing.includes(t));
+	if (add.length === 0) return content;
+	return setFrontmatterList(content, "weak_topics", [...existing, ...add]);
 }
 
 /** The items planned for `date`, with the topics they refer to. */

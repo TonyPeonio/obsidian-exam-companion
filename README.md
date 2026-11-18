@@ -95,7 +95,10 @@ sections are appended after that. *Record quiz results* writes only the `weak_to
 frontmatter and the days of `## Plan` from today on; every other property, the days before today
 and all other sections stay exactly as they are. In the days it rebuilds, items you have ticked
 stay ticked on their day and are not planned again, and lines that are not plan items (your own
-tasks and remarks) stay under their day; unticked plan items there are scheduled afresh.
+tasks and remarks, with the blank lines between them) stay under their day, after that day's
+tasks. Unticked plan items for the topics listed under `## Topics` are scheduled afresh, so an
+edit to such a line is not kept; a line of the same shape that links to any other note is your
+own task and stays.
 
 **Quiz.** The system prompt asks for exactly N `Q:` / `A:` pairs supported by the given text, in
 explain/compare/compute style; the user message carries today's topics' text, trimmed to the

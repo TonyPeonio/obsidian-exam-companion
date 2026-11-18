@@ -85,16 +85,24 @@ export function setFrontmatterList(content: string, key: string, values: string[
 	return `---${eol}${lines.join(eol)}${eol}---${closing}${content.slice(m[0].length)}`;
 }
 
+/**
+ * Reads `\"` and `\\` in a quoted value back as `"` and `\`. Any other backslash is kept as it
+ * is, so a value written before 0.1.2 (backslash not doubled) reads the same as it did.
+ */
 function unquote(s: string): string {
 	const t = s.trim();
-	if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) return t.slice(1, -1).replace(/\\"/g, '"');
+	if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) return t.slice(1, -1).replace(/\\(["\\])/g, "$1");
 	return t;
 }
 
-/** Quotes when YAML would otherwise misread the value (colons, leading symbols, brackets). */
+/**
+ * Quotes when YAML would otherwise misread the value (colons, leading symbols, brackets).
+ * Inside double quotes YAML reads a backslash as the start of an escape, and one it does not
+ * know (`\m` in `$\mathbb{R}$`) makes the whole block invalid, so backslashes are doubled.
+ */
 function quote(s: string): string {
 	if (s === "") return '""';
 	if (/^[\d.-]+$/.test(s) && !/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-	if (/[:#[\]{}"'|>&*!%@`,]/.test(s) || /^\s|\s$/.test(s) || /^(true|false|null|yes|no)$/i.test(s)) return `"${s.replace(/"/g, '\\"')}"`;
+	if (/[:#[\]{}"'|>&*!%@`,]/.test(s) || /^\s|\s$/.test(s) || /^(true|false|null|yes|no)$/i.test(s)) return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 	return s;
 }
